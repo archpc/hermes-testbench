@@ -7,11 +7,12 @@ dispatch through :class:`TestBenchEngine`. Never auto-runs suites on startup.
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import errno
 import fcntl
 import os
 from pathlib import Path
+import queue
 import select
 import shutil
 import signal
@@ -19,9 +20,10 @@ import struct
 import subprocess
 import sys
 import termios
+import threading
 import time
 import tty
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from .engine import TestBenchEngine
 from .schema import ProfileName, RunRecord, RunStatus, utc_now_iso
@@ -231,61 +233,214 @@ def _copy_text(text: str) -> str:
     if os.environ.get("TMUX") and tmux_bin:
         rc = subprocess.run([tmux_bin, "set-buffer", "--", text], capture_output=True, timeout=2.0, check=False).returncode
         if rc == 0:
-            return "copied repro command to tmux buffer"
+            return "Copied repro to tmux buffer"
     pbcopy = shutil.which("pbcopy")
     if pbcopy:
         rc = subprocess.run([pbcopy], input=text, text=True, capture_output=True, timeout=2.0, check=False).returncode
         if rc == 0:
-            return "copied repro command to clipboard"
+            return "Copied repro to clipboard"
     return f"repro: {text[:80]}"
 
 
-def _execute_action(eng: TestBenchEngine, state: TuiState, action: TuiAction) -> TuiState:
+@dataclass(frozen=True)
+class _ActionResult:
+    slot: str
+    kind: str
+    minibuffer: str
+    refresh: bool = False
+    ok: bool = True
+
+
+class _BackgroundActionRunner:
+    """Bounded 2-slot ('copy', 'action') stdlib background runner with wake-pipe notify."""
+
+    _SLOTS = ("copy", "action")
+
+    def __init__(self, wake_fd: Optional[int] = None) -> None:
+        self._wake_fd = wake_fd
+        self._lock = threading.Lock()
+        self._in_flight: Set[str] = set()
+        self._closed = False
+        self._results: "queue.Queue[_ActionResult]" = queue.Queue()
+
+    def is_busy(self, slot: Optional[str] = None) -> bool:
+        with self._lock:
+            if slot is None:
+                return bool(self._in_flight)
+            return slot in self._in_flight
+
+    def submit(
+        self,
+        slot: str,
+        kind: str,
+        fn: Callable[[], Tuple[str, bool]],
+    ) -> bool:
+        if slot not in self._SLOTS:
+            raise ValueError(f"unknown action slot: {slot!r}")
+        with self._lock:
+            if self._closed or slot in self._in_flight:
+                return False
+            self._in_flight.add(slot)
+
+        t = threading.Thread(
+            target=self._run_worker,
+            args=(slot, kind, fn),
+            name=f"tui-{slot}-{kind}",
+            daemon=True,
+        )
+        t.start()
+        return True
+
+    def _run_worker(
+        self,
+        slot: str,
+        kind: str,
+        fn: Callable[[], Tuple[str, bool]],
+    ) -> None:
+        try:
+            msg, refresh = fn()
+            res = _ActionResult(slot=slot, kind=kind, minibuffer=msg, refresh=refresh, ok=True)
+        except Exception as exc:
+            res = _ActionResult(slot=slot, kind=kind, minibuffer=f"{kind} failed: {exc}", refresh=False, ok=False)
+        finally:
+            with self._lock:
+                self._in_flight.discard(slot)
+                closed = self._closed
+                wake_fd = self._wake_fd
+            if not closed:
+                self._results.put(res)
+                if wake_fd is not None and wake_fd >= 0:
+                    try:
+                        os.write(wake_fd, b"a")
+                    except OSError:
+                        pass
+
+    def drain_results(self) -> List[_ActionResult]:
+        items: List[_ActionResult] = []
+        while True:
+            try:
+                items.append(self._results.get_nowait())
+            except queue.Empty:
+                break
+        return items
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._wake_fd = None
+        self.drain_results()
+
+
+def _resolve_profile_target(state: TuiState, proj_name: str) -> Path:
+    for r in state.runs:
+        if not proj_name or r.project == proj_name:
+            return Path(r.project_root)
+    for p in state.projects:
+        pname = p.get("name") if isinstance(p, dict) else getattr(p, "name", "")
+        proot = p.get("project_root") if isinstance(p, dict) else getattr(p, "root", "")
+        if proot and (not proj_name or pname == proj_name):
+            return Path(str(proot))
+    return Path.cwd()
+
+
+def _execute_action(
+    eng: TestBenchEngine,
+    state: TuiState,
+    action: TuiAction,
+    runner: Optional[_BackgroundActionRunner] = None,
+) -> TuiState:
     if action.kind == "copy_repro":
-        msg = _copy_text(str(action.payload.get("repro") or ""))
+        repro = str(action.payload.get("repro") or "")
+
+        def _do_copy() -> Tuple[str, bool]:
+            try:
+                return _copy_text(repro), False
+            except Exception as exc:
+                return f"copy failed: {exc}", False
+
+        if runner is not None:
+            if not runner.submit("copy", "copy_repro", _do_copy):
+                return replace(state, minibuffer="Action already in progress")
+            return replace(state, minibuffer="Copying repro...")
+        msg, _ = _do_copy()
         return replace(state, minibuffer=msg)
+
+    def _with_isolated_engine(fn: Callable[[TestBenchEngine], Tuple[str, bool]]) -> Tuple[str, bool]:
+        if isinstance(eng, TestBenchEngine) and isinstance(getattr(eng, "store", None), TestBenchStore):
+            worker_store = TestBenchStore(home=eng.store.home)
+            try:
+                return fn(TestBenchEngine(worker_store))
+            finally:
+                worker_store.close()
+        return fn(eng)
 
     if action.kind == "cancel_run":
         rid = str(action.payload.get("run_id") or "")
-        try:
-            eng.cancel(rid)
-            return replace(_refresh_from_store(eng.store, state), minibuffer=f"cancelled {rid}")
-        except Exception as exc:
-            return replace(state, minibuffer=f"cancel failed: {exc}")
+
+        def _do_cancel() -> Tuple[str, bool]:
+            try:
+                def _run(w_eng: TestBenchEngine) -> Tuple[str, bool]:
+                    w_eng.cancel(rid)
+                    return f"cancelled {rid}", True
+
+                return _with_isolated_engine(_run) if runner is not None else _run(eng)
+            except Exception as exc:
+                return f"cancel failed: {exc}", False
+
+        if runner is not None:
+            if not runner.submit("action", "cancel_run", _do_cancel):
+                return replace(state, minibuffer="Action already in progress")
+            return replace(state, minibuffer=f"Cancelling {rid}...")
+        msg, refresh = _do_cancel()
+        next_state = _refresh_from_store(eng.store, state) if refresh else state
+        return replace(next_state, minibuffer=msg)
 
     if action.kind == "rerun":
         rid = str(action.payload.get("run_id") or "")
-        orig = eng.store.get_run(rid)
-        if orig is None:
-            return replace(state, minibuffer=f"unknown run {rid}")
-        try:
-            rec = eng.spawn_async(Path(orig.project_root), profile=orig.profile, wait_up_to_s=0.15)
-            return replace(_refresh_from_store(eng.store, state), minibuffer=f"launched {rec.run_id} ({rec.status})")
-        except Exception as exc:
-            return replace(state, minibuffer=f"rerun failed: {exc}")
+
+        def _do_rerun() -> Tuple[str, bool]:
+            try:
+                def _run(w_eng: TestBenchEngine) -> Tuple[str, bool]:
+                    orig = w_eng.store.get_run(rid)
+                    if orig is None:
+                        return f"unknown run {rid}", False
+                    rec = w_eng.spawn_async(Path(orig.project_root), profile=orig.profile, wait_up_to_s=0.15)
+                    return f"launched {rec.run_id} ({rec.status})", True
+
+                return _with_isolated_engine(_run) if runner is not None else _run(eng)
+            except Exception as exc:
+                return f"rerun failed: {exc}", False
+
+        if runner is not None:
+            if not runner.submit("action", "rerun", _do_rerun):
+                return replace(state, minibuffer="Action already in progress")
+            return replace(state, minibuffer="Starting rerun...")
+        msg, refresh = _do_rerun()
+        next_state = _refresh_from_store(eng.store, state) if refresh else state
+        return replace(next_state, minibuffer=msg)
 
     if action.kind == "run_profile":
         profile = str(action.payload.get("profile") or "unit")
         proj_name = str(action.payload.get("project") or state.project_filter or "")
-        target_path: Optional[Path] = None
-        for r in state.runs:
-            if not proj_name or r.project == proj_name:
-                target_path = Path(r.project_root)
-                break
-        if target_path is None:
-            for p in state.projects:
-                pname = p.get("name") if isinstance(p, dict) else getattr(p, "name", "")
-                proot = p.get("project_root") if isinstance(p, dict) else getattr(p, "root", "")
-                if proot and (not proj_name or pname == proj_name):
-                    target_path = Path(str(proot))
-                    break
-        if target_path is None:
-            target_path = Path.cwd()
-        try:
-            rec = eng.spawn_async(target_path, profile=profile, wait_up_to_s=0.15)
-            return replace(_refresh_from_store(eng.store, state), minibuffer=f"launched {rec.run_id} ({rec.status})")
-        except Exception as exc:
-            return replace(state, minibuffer=f"run failed: {exc}")
+        target_path = _resolve_profile_target(state, proj_name)
+
+        def _do_run_profile() -> Tuple[str, bool]:
+            try:
+                def _run(w_eng: TestBenchEngine) -> Tuple[str, bool]:
+                    rec = w_eng.spawn_async(target_path, profile=profile, wait_up_to_s=0.15)
+                    return f"launched {rec.run_id} ({rec.status})", True
+
+                return _with_isolated_engine(_run) if runner is not None else _run(eng)
+            except Exception as exc:
+                return f"run failed: {exc}", False
+
+        if runner is not None:
+            if not runner.submit("action", "run_profile", _do_run_profile):
+                return replace(state, minibuffer="Action already in progress")
+            return replace(state, minibuffer=f"Starting {profile}...")
+        msg, refresh = _do_run_profile()
+        next_state = _refresh_from_store(eng.store, state) if refresh else state
+        return replace(next_state, minibuffer=msg)
 
     return state
 
@@ -332,6 +487,7 @@ def run_tui(
     wake_r, wake_w = os.pipe()
     os.set_blocking(wake_r, False)
     os.set_blocking(wake_w, False)
+    runner = _BackgroundActionRunner(wake_fd=wake_w)
 
     resized = False
     stop_requested = False
@@ -405,10 +561,19 @@ def run_tui(
             rlist, _, _ = select.select([in_fd, wake_r], [], [], wait_timeout)
 
             if wake_r in rlist:
-                try:
-                    os.read(wake_r, 64)
-                except OSError:
-                    pass
+                while True:
+                    try:
+                        chunk = os.read(wake_r, 256)
+                        if not chunk:
+                            break
+                    except OSError:
+                        break
+
+            for res in runner.drain_results():
+                if res.refresh and store is not None:
+                    state = _refresh_from_store(store, state)
+                    last_dv = store.data_version()
+                state = replace(state, minibuffer=res.minibuffer)
 
             if in_fd in rlist:
                 for key in _read_keys(in_fd):
@@ -418,8 +583,7 @@ def run_tui(
                             stop_requested = True
                             break
                         if eng is not None:
-                            state = _execute_action(eng, state, act)
-                            last_dv = store.data_version() if store is not None else -1
+                            state = _execute_action(eng, state, act, runner=runner)
 
             if stop_requested:
                 break
@@ -440,6 +604,7 @@ def run_tui(
                         last_dv = cur_dv
         return 0
     finally:
+        runner.shutdown()
         try:
             termios.tcsetattr(in_fd, termios.TCSANOW, orig_attrs)
         except termios.error:
