@@ -210,15 +210,17 @@ def execute_suite(
         ]
         return result, None
 
-    # Gate 2: untrusted manifest suites may not request network or repo writes.
+    # Gate 2: untrusted manifest suites may not request network, repo writes, or unnested sandboxing.
     if suite.custom_from_manifest and not trusted_manifest and (
-        suite.allow_network or suite.allow_repo_write
+        suite.allow_network or suite.allow_repo_write or suite.allow_nested_sandbox
     ):
         caps = []
         if suite.allow_network:
             caps.append("allow_network")
         if suite.allow_repo_write:
             caps.append("allow_repo_write")
+        if suite.allow_nested_sandbox:
+            caps.append("allow_nested_sandbox")
         result = _base_result(suite, cwd=cwd, status=RunStatus.BLOCKED, repro=repro, started_at=started_at)
         result.total_count = 1
         result.blocked_count = 1
@@ -302,6 +304,7 @@ def execute_suite(
             needs_pty=suite.needs_pty,
             allow_network=suite.allow_network,
             allow_repo_write=suite.allow_repo_write,
+            use_seatbelt=not suite.allow_nested_sandbox,
             env_overrides=suite.env_overrides,
             cancel_flag_path=cancel_flag_path,
             scratch_root=scratch_root,

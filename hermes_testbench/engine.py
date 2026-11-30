@@ -231,6 +231,7 @@ def _fallback_discover(root: Path, *, store: Optional[TestBenchStore] = None) ->
                     needs_pty=bool(item.get("needs_pty", False)),
                     allow_network=bool(item.get("allow_network", False)),
                     allow_repo_write=bool(item.get("allow_repo_write", False)),
+                    allow_nested_sandbox=bool(item.get("allow_nested_sandbox", False)),
                     billable=bool(item.get("billable", False)),
                     custom_from_manifest=True,
                     env_overrides={str(k): str(v) for k, v in (item.get("env") or {}).items()},
@@ -313,7 +314,11 @@ def _fallback_execute_suite(
             ),
             None,
         )
-    if suite.custom_from_manifest and (suite.allow_network or suite.allow_repo_write) and not trusted_manifest:
+    if (
+        suite.custom_from_manifest
+        and (suite.allow_network or suite.allow_repo_write or suite.allow_nested_sandbox)
+        and not trusted_manifest
+    ):
         return (
             SuiteResult(
                 name=suite.name,
@@ -326,7 +331,7 @@ def _fallback_execute_suite(
                 finished_at=utc_now_iso(),
                 blocked_count=1,
                 total_count=1,
-                summary_excerpt="Untrusted .testbench.toml suite requesting network/repo-write requires 'testbench trust'",
+                summary_excerpt="Untrusted .testbench.toml suite requesting network/repo-write/nested-sandbox requires 'testbench trust'",
                 repro_command=repro,
             ),
             None,
@@ -343,6 +348,7 @@ def _fallback_execute_suite(
         needs_pty=suite.needs_pty,
         allow_network=suite.allow_network,
         allow_repo_write=suite.allow_repo_write,
+        use_seatbelt=not suite.allow_nested_sandbox,
         env_overrides=suite.env_overrides,
         cancel_flag_path=cancel_flag_path,
         on_output=on_output,
@@ -1146,6 +1152,7 @@ class TestBenchEngine:
                             needs_pty=bool(prev_s.isolation_meta.get("needs_pty", False)),
                             allow_network=bool(prev_s.isolation_meta.get("allow_network", False)),
                             allow_repo_write=bool(prev_s.isolation_meta.get("allow_repo_write", False)),
+                            allow_nested_sandbox=prev_s.isolation_meta.get("seatbelt") == "disabled",
                         )
                         sres, _ = self._execute_suite_fn(
                             spec_s,

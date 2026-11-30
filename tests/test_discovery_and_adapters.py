@@ -630,6 +630,25 @@ class ExecuteSuitePolicyTests(unittest.TestCase):
         self.assertEqual(result.status, RunStatus.PASS)
         self.assertEqual(self.run_mock.call_count, 1)
 
+    def test_untrusted_custom_manifest_nested_sandbox_is_blocked(self) -> None:
+        from hermes_testbench.schema import FailureKind, RunStatus
+
+        suite = _suite(custom_from_manifest=True, allow_nested_sandbox=True)
+        result, _usage = self._exec(suite, trusted_manifest=False)
+        self.assertEqual(result.status, RunStatus.BLOCKED)
+        self.assertEqual(result.failures[0].kind, FailureKind.UNTRUSTED_MANIFEST)
+        self.assertIn("allow_nested_sandbox", result.summary_excerpt)
+        self.assertEqual(self.run_mock.call_count, 0)
+
+    def test_trusted_manifest_allows_nested_sandbox_disables_seatbelt(self) -> None:
+        from hermes_testbench.schema import RunStatus
+
+        suite = _suite(custom_from_manifest=True, allow_nested_sandbox=True)
+        result, _usage = self._exec(suite, trusted_manifest=True)
+        self.assertEqual(result.status, RunStatus.PASS)
+        self.assertEqual(self.run_mock.call_count, 1)
+        self.assertFalse(self.run_mock.call_args.kwargs["use_seatbelt"])
+
     def test_non_manifest_suite_is_not_gated_on_network(self) -> None:
         from hermes_testbench.schema import RunStatus
 

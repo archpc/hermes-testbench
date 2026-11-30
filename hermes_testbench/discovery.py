@@ -152,6 +152,7 @@ _MANIFEST_SUITE_FIELDS = frozenset(
         "needs_pty",
         "allow_network",
         "allow_repo_write",
+        "allow_nested_sandbox",
         "billable",
         "custom_from_manifest",
         "env_overrides",
@@ -309,6 +310,9 @@ def _suite_from_manifest(
         needs_pty=_as_bool(entry.get("needs_pty"), f"{where} needs_pty"),
         allow_network=_as_bool(entry.get("allow_network"), f"{where} allow_network"),
         allow_repo_write=_as_bool(entry.get("allow_repo_write"), f"{where} allow_repo_write"),
+        allow_nested_sandbox=_as_bool(
+            entry.get("allow_nested_sandbox"), f"{where} allow_nested_sandbox"
+        ),
         billable=_as_bool(entry.get("billable"), f"{where} billable"),
         custom_from_manifest=custom_from_manifest,
         env_overrides=env,

@@ -67,6 +67,7 @@ class SuiteSpec:
     needs_pty: bool = False
     allow_network: bool = False
     allow_repo_write: bool = False
+    allow_nested_sandbox: bool = False
     billable: bool = False
     custom_from_manifest: bool = False
     env_overrides: Dict[str, str] = field(default_factory=dict)
